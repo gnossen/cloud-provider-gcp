@@ -37,9 +37,10 @@ func startDynamicPodIPControllerWrapper(
 	completedConfig *cloudcontrollerconfig.CompletedConfig,
 	cloud cloudprovider.Interface,
 	enableMultiNetworking bool,
+	publishedCIDRStore *dynamicpodip.PublishedPodCIDRStore,
 ) app.InitFunc {
 	return func(ctx context.Context, controllerContext genericcontrollermanager.ControllerContext) (controller.Interface, bool, error) {
-		return startDynamicPodIPController(completedConfig, ctx, cloud, enableMultiNetworking)
+		return startDynamicPodIPController(completedConfig, ctx, cloud, enableMultiNetworking, publishedCIDRStore)
 	}
 }
 
@@ -48,6 +49,7 @@ func startDynamicPodIPController(
 	ctx context.Context,
 	cloud cloudprovider.Interface,
 	enableMultiNetworking bool,
+	publishedCIDRStore *dynamicpodip.PublishedPodCIDRStore,
 ) (controller.Interface, bool, error) {
 	klog.Info("Starting Dynamic Pod IP Controller")
 
@@ -85,6 +87,7 @@ func startDynamicPodIPController(
 			ClusterName:                  ccmConfig.ComponentConfig.KubeCloudShared.ClusterName,
 			PodIPBackend:                 dynamicpodip.BackendType(dynamicPodIPBackend),
 			NetworkClient:                networkClient,
+			PublishedCIDRStore:           publishedCIDRStore,
 		},
 		ccmConfig.ClientBuilder.ClientOrDie("dynamic-pod-ip-controller"),
 		nncClient,
