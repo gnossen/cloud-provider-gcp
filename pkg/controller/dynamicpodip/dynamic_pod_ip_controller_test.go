@@ -2943,10 +2943,16 @@ func TestStatusController_NodeUpdateFilter(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "network-status annotation ignored",
+			old:      ready,
+			new:      withAnnotations(ready, map[string]string{networkv1.NodeNetworkAnnotationKey: `[]`}),
+			expected: false,
+		},
+		{
 			name:     "multi-network IP capacity changes",
 			old:      withCapacity(ready, corev1.ResourceList{ipResource: resource.MustParse("8")}),
 			new:      withCapacity(ready, corev1.ResourceList{ipResource: resource.MustParse("16")}),
-			expected: true,
+			expected: false,
 		},
 		{
 			name:     "unrelated capacity changes",

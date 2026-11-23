@@ -94,9 +94,9 @@ func TestResolveKubernetesNetworkName(t *testing.T) {
 		subnetURL = "https://www.googleapis.com/compute/v1/projects/p/regions/us-central1/subnetworks/custom-subnet"
 		attURL    = "https://www.googleapis.com/compute/v1/projects/p/regions/us-central1/networkAttachments/my-psc-att"
 	)
-	nic0 := &networkInterface{Name: "nic0", Network: vpcURL, Subnetwork: subnetURL}
-	nic1 := &networkInterface{Name: "nic1", Network: vpcURL, Subnetwork: subnetURL}
-	psc := &networkInterface{Name: "nic2", NetworkAttachment: attURL}
+	nic0 := &networkInterface{Name: "nic0", Network: vpcURL, Subnetwork: subnetURL, NetworkIP: "10.0.0.1"}
+	nic1 := &networkInterface{Name: "nic1", Network: vpcURL, Subnetwork: subnetURL, NetworkIP: "10.0.0.2"}
+	psc := &networkInterface{Name: "nic2", NetworkAttachment: attURL, NetworkIP: "10.0.0.3"}
 
 	resolver := newTestResolver(map[string]networkv1.GKENetworkParamSetSpec{
 		"red-net":  {VPC: "custom-vpc", VPCSubnet: "custom-subnet", PodIPv4Ranges: podRanges("red-pods")},
@@ -495,5 +495,33 @@ func TestNetworkResolver_InformerDriven(t *testing.T) {
 	r.handleNetworkDelete(cache.DeletedFinalStateUnknown{Key: "blue-net", Obj: readyL3Network("blue-net", "blue-gnp")})
 	if _, ok := r.LookupNetworkParams("blue-net"); ok {
 		t.Error("tombstoned Network delete was not applied")
+	}
+}
+
+// TestNetworkResolver_SharedRangeDistinctStacks verifies that when Networks
+// with distinct StackTypes share a secondary range or attachment across
+// heterogeneous node pools, range attribution matches each interface's stack.
+func TestNetworkResolver_SharedRangeDistinctStacks(t *testing.T) {
+	r := NewNetworkResolver(nil, nil)
+	r.UpsertGNP(gnp("sec1-l3-gnp", "sec1-vpc", "sec1-sub", "sec1-pods-a"))
+
+	dual := readyL3Network("net-dual", "sec1-l3-gnp")
+	dual.Spec.StackType = networkv1.DualStackType
+	r.UpsertNetwork(dual)
+
+	v4 := readyL3Network("net-v4", "sec1-l3-gnp")
+	v4.Spec.StackType = networkv1.IPv4StackType
+	r.UpsertNetwork(v4)
+
+	v4Iface := &networkInterface{Name: "nic1", Network: "sec1-vpc", Subnetwork: "sec1-sub", NetworkIP: "192.168.10.4"}
+	dualIface := &networkInterface{Name: "nic1", Network: "sec1-vpc", Subnetwork: "sec1-sub", NetworkIP: "192.168.10.5", IPv6Address: "fd20:566:2b3b::1:0:0"}
+
+	gotV4, err := resolveKubernetesNetworkName(r, v4Iface, "sec1-pods-a")
+	if err != nil || gotV4 != "net-v4" {
+		t.Errorf("IPV4_ONLY interface resolved to (%q, %v), want (\"net-v4\", nil)", gotV4, err)
+	}
+	gotDual, err := resolveKubernetesNetworkName(r, dualIface, "sec1-pods-a")
+	if err != nil || gotDual != "net-dual" {
+		t.Errorf("IPV4_IPV6 interface resolved to (%q, %v), want (\"net-dual\", nil)", gotDual, err)
 	}
 }
