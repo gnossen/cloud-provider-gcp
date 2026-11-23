@@ -154,18 +154,24 @@ func resolveKubernetesNetworkName(resolver *NetworkResolver, iface *networkInter
 		return "", fmt.Errorf("unsupported interface with empty name")
 	}
 
-	var netName string
-	var ready, claimed bool
+	var params NetworkParams
+	var claimed bool
 	if iface.NetworkAttachment != "" {
-		netName, ready, claimed = resolver.networkByAttachment(iface.NetworkAttachment)
+		params, claimed = resolver.networkByAttachmentForInterface(iface.NetworkAttachment, iface)
 	} else {
-		netName, ready, claimed = resolver.networkByVPCSubnetRange(iface.Network, iface.Subnetwork, subnetworkRangeName)
+		params, claimed = resolver.networkByVPCSubnetRangeForInterface(iface.Network, iface.Subnetwork, subnetworkRangeName, iface)
 	}
 	if claimed {
-		if !ready {
-			return "", fmt.Errorf("network %q is not Ready", netName)
+		if !params.Ready {
+			return "", fmt.Errorf("network %q is not Ready", params.NetworkName)
 		}
-		return netName, nil
+		if params.ExternalIPv4 {
+			return "", fmt.Errorf("network %q uses external IPv4 IPAM", params.NetworkName)
+		}
+		if !interfaceMatchesNetworkStack(params, iface) {
+			return "", fmt.Errorf("network %q stackType %q does not match interface %q", params.NetworkName, params.StackType, iface.Name)
+		}
+		return params.NetworkName, nil
 	}
 
 	if iface.Name == defaultInterfaceName {
@@ -201,6 +207,32 @@ func ipv6PodRange(addr string) (string, bool) {
 // IPv6 pod addresses.
 func stackTypeHasIPv6(st networkv1.StackType) bool {
 	return st == networkv1.IPv6StackType || st == networkv1.DualStackType
+}
+
+// interfaceMatchesNetworkStack reports whether iface satisfies the Network's
+// StackType requirement: the default network uses capability matching so single-
+// stack clusters work on dual-stack subnets, while additional networks require
+// strict equality between iface's effective stack and params.StackType.
+func interfaceMatchesNetworkStack(params NetworkParams, iface *networkInterface) bool {
+	nicStack, ok := iface.effectiveStackType()
+	if !ok {
+		return false
+	}
+	netStack := params.StackType
+	if netStack == "" {
+		netStack = networkv1.IPv4StackType
+	}
+	if !networkv1.IsDefaultNetwork(params.NetworkName) {
+		return nicStack == netStack
+	}
+	switch netStack {
+	case networkv1.DualStackType:
+		return nicStack == networkv1.DualStackType
+	case networkv1.IPv6StackType:
+		return nicStack == networkv1.IPv6StackType || nicStack == networkv1.DualStackType
+	default:
+		return nicStack == networkv1.IPv4StackType || nicStack == networkv1.DualStackType
+	}
 }
 
 // defaultInterfaceName is the name GCE gives a VM's primary network interface.
