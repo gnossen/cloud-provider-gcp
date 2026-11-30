@@ -169,9 +169,13 @@ func TestPerformMultiNetwork_StrictStackEqualityAndExternalIPAM(t *testing.T) {
 
 	cs := k8sfake.NewSimpleClientset()
 	ca, _, _ := newCapacityTestAllocator(t, true, dynamicpodip.NewPublishedPodCIDRStore(), cs, cs, nws, gnps)
-	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-0", Annotations: map[string]string{
-		networkv1.NodeNetworkAnnotationKey: `[{"name":"dev-v6"}]`,
-	}}}
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:   "node-0",
+		Labels: map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-ipv6"},
+		Annotations: map[string]string{
+			networkv1.NodeNetworkAnnotationKey: `[{"name":"dev-v6"}]`,
+		},
+	}}
 
 	defCIDRs, err := ca.performMultiNetworkCIDRAllocation(node, ifaces, false)
 	if err != nil {
@@ -196,6 +200,30 @@ func TestPerformMultiNetwork_StrictStackEqualityAndExternalIPAM(t *testing.T) {
 	if err := json.Unmarshal([]byte(node.Annotations[networkv1.MultiNetworkAnnotationKey]), &gotNws); err != nil || len(gotNws) != 0 {
 		t.Fatalf("expected empty multi-network annotation for IPv6 device/external IPAM, got %+v (err=%v)", gotNws, err)
 	}
+
+	// Without mn-ipv6 on the node, IPv6Address is omitted from dual-stack
+	// interfaces and IPv6-only interfaces (like dev-v6) are excluded entirely.
+	nodeWithoutGate := &v1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:   "node-no-gate",
+		Labels: map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-migration"},
+		Annotations: map[string]string{
+			networkv1.NodeNetworkAnnotationKey: `[{"name":"dev-v6"}]`,
+		},
+	}}
+	if _, err := ca.performMultiNetworkCIDRAllocation(nodeWithoutGate, ifaces, false); err != nil {
+		t.Fatalf("performMultiNetworkCIDRAllocation without gate failed: %v", err)
+	}
+	gotNorthNoGate, err := networkv1.ParseNorthInterfacesAnnotation(nodeWithoutGate.Annotations[networkv1.NorthInterfacesAnnotationKey])
+	if err != nil {
+		t.Fatalf("failed to parse north-interfaces without gate: %v", err)
+	}
+	wantNorthNoGate := networkv1.NorthInterfacesAnnotation{
+		{Network: "ext-v4", IpAddress: "10.2.0.1"},
+		{Network: "ext-dual", IpAddress: "10.3.0.1"},
+	}
+	if diff := cmp.Diff(wantNorthNoGate, gotNorthNoGate); diff != "" {
+		t.Fatalf("north-interfaces without mn-ipv6 mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestSyncNodeIPCapacity(t *testing.T) {
@@ -210,6 +238,7 @@ func TestSyncNodeIPCapacity(t *testing.T) {
 
 	testCases := []struct {
 		desc         string
+		labels       map[string]string
 		networks     []*networkv1.Network
 		gnps         []*networkv1.GKENetworkParamSet
 		northNets    []string
@@ -221,7 +250,8 @@ func TestSyncNodeIPCapacity(t *testing.T) {
 		wantPreserve v1.ResourceList
 	}{
 		{
-			desc: "internal IPv4 (/24->128, /27->16), ANEs (1->1, 2->1), IPv6 (/112->32768), default excluded",
+			desc:   "internal IPv4 (/24->128, /27->16), ANEs (1->1, 2->1), IPv6 (/112->32768), default excluded",
+			labels: map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-ipv6"},
 			networks: []*networkv1.Network{
 				network(networkv1.DefaultPodNetworkName, "def", true),
 				network("net-24", "g1", true),
@@ -243,7 +273,8 @@ func TestSyncNodeIPCapacity(t *testing.T) {
 			wantIPKeys: map[string]int64{"net-24": 128, "net-27": 16, "net-ane1": 1, "net-ane2": 1, "net-v6": 32768},
 		},
 		{
-			desc: "dual-stack uses min(v4, v6) and omits when either family is missing",
+			desc:   "dual-stack uses min(v4, v6) and omits when either family is missing",
+			labels: map[string]string{utilnode.DPv2UnifiedCNILabelKey: utilnode.DPv2UnifiedCNIMNIPv6Token},
 			networks: []*networkv1.Network{
 				makeTestNet("dual-ok", "g1", networkv1.L3NetworkType, networkv1.DualStackType, true, false, false, false),
 				makeTestNet("dual-missing-v4", "g2", networkv1.L3NetworkType, networkv1.DualStackType, true, false, false, false),
@@ -259,7 +290,8 @@ func TestSyncNodeIPCapacity(t *testing.T) {
 			wantIPKeys: map[string]int64{"dual-ok": 16},
 		},
 		{
-			desc: "external IPAM modes and mixed external v4 + internal v6",
+			desc:   "external IPAM modes and mixed external v4 + internal v6",
+			labels: map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-migration_mn-ipv6"},
 			networks: []*networkv1.Network{
 				makeTestNet("ext-v4", "g1", networkv1.L3NetworkType, networkv1.IPv4StackType, true, true, false, false),
 				makeTestNet("ext-dhcp", "g2", networkv1.L3NetworkType, networkv1.IPv4StackType, true, false, true, false),
@@ -318,6 +350,54 @@ func TestSyncNodeIPCapacity(t *testing.T) {
 				"networking.gke.io.networks/rdma-dev": *resource.NewQuantity(2, resource.DecimalSI),
 			},
 		},
+		{
+			desc:   "without mn-ipv6 token: withholds and strips L3/External/Device IPv6 & dual-stack while keeping IPv4",
+			labels: map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-migration"},
+			networks: []*networkv1.Network{
+				makeTestNet("net-v4", "g1", networkv1.L3NetworkType, networkv1.IPv4StackType, true, false, false, false),
+				makeTestNet("ext-v4", "g2", networkv1.L3NetworkType, networkv1.IPv4StackType, true, true, false, false),
+				networkAll("dev-v4", "g3", networkv1.DeviceNetworkType, true),
+				makeTestNet("net-v6", "g4", networkv1.L3NetworkType, networkv1.IPv6StackType, true, false, false, false),
+				makeTestNet("dual-ok", "g5", networkv1.L3NetworkType, networkv1.DualStackType, true, false, false, false),
+				makeTestNet("mixed-dual", "g6", networkv1.L3NetworkType, networkv1.DualStackType, true, true, false, false),
+				makeTestNet("ext-v6", "g7", networkv1.L3NetworkType, networkv1.IPv6StackType, true, false, false, true),
+				makeTestNet("dev-v6", "g8", networkv1.DeviceNetworkType, networkv1.IPv6StackType, true, false, false, false),
+				makeTestNet("dev-dual", "g9", networkv1.DeviceNetworkType, networkv1.DualStackType, true, false, false, false),
+			},
+			northNets: []string{"ext-v4", "dev-v4", "mixed-dual", "ext-v6", "dev-v6", "dev-dual"},
+			podsCap:   110,
+			synced:    true,
+			published: map[string][]string{
+				"net-v4":     {"10.1.0.0/24"},
+				"dual-ok":    {"10.2.0.0/24", "2600:1900:2::/112"},
+				"net-v6":     {"2600:1900:1::/112"},
+				"mixed-dual": {"2600:1900:5::/112"},
+			},
+			existingCap: v1.ResourceList{
+				ipKey("net-v6"):     *resource.NewQuantity(32768, resource.DecimalSI),
+				ipKey("dual-ok"):    *resource.NewQuantity(128, resource.DecimalSI),
+				ipKey("mixed-dual"): *resource.NewQuantity(110, resource.DecimalSI),
+				ipKey("ext-v6"):     *resource.NewQuantity(110, resource.DecimalSI),
+				ipKey("dev-v6"):     *resource.NewQuantity(1, resource.DecimalSI),
+			},
+			wantIPKeys: map[string]int64{"net-v4": 128, "ext-v4": 110, "dev-v4": 1},
+		},
+		{
+			desc: "missing unified-cni label strips stale IPv6/dual-stack even before initial GCE sync (!synced)",
+			networks: []*networkv1.Network{
+				makeTestNet("ready-v4", "g1", networkv1.L3NetworkType, networkv1.IPv4StackType, true, false, false, false),
+				makeTestNet("ready-v6", "g2", networkv1.L3NetworkType, networkv1.IPv6StackType, true, false, false, false),
+				makeTestNet("ready-dual", "g3", networkv1.L3NetworkType, networkv1.DualStackType, true, false, false, false),
+			},
+			podsCap: 110,
+			synced:  false,
+			existingCap: v1.ResourceList{
+				ipKey("ready-v4"):   *resource.NewQuantity(128, resource.DecimalSI),
+				ipKey("ready-v6"):   *resource.NewQuantity(32768, resource.DecimalSI),
+				ipKey("ready-dual"): *resource.NewQuantity(64, resource.DecimalSI),
+			},
+			wantIPKeys: map[string]int64{"ready-v4": 128},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -334,9 +414,13 @@ func TestSyncNodeIPCapacity(t *testing.T) {
 				capMap[k] = v.DeepCopy()
 			}
 			node := &v1.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: "node-0", Annotations: map[string]string{
-					networkv1.NorthInterfacesAnnotationKey: makeNorthAnn(tc.northNets...),
-				}},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "node-0",
+					Labels: tc.labels,
+					Annotations: map[string]string{
+						networkv1.NorthInterfacesAnnotationKey: makeNorthAnn(tc.northNets...),
+					},
+				},
 				Status: v1.NodeStatus{Capacity: capMap.DeepCopy()},
 			}
 			cs := k8sfake.NewSimpleClientset()
@@ -400,6 +484,30 @@ func TestNodePredicatesUnderPopulateNNC(t *testing.T) {
 	withChangedCPU.Status.Capacity[v1.ResourceCPU] = *resource.NewQuantity(16, resource.DecimalSI)
 	if nodeNeedsCapacitySync(base, withChangedCPU) {
 		t.Fatalf("expected CPU change NOT to trigger nodeNeedsCapacitySync")
+	}
+
+	withOtherCNIToken := base.DeepCopy()
+	withOtherCNIToken.Labels = map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-migration"}
+	if nodeNeedsCapacitySync(base, withOtherCNIToken) {
+		t.Fatalf("expected unrelated gke-dpv2-unified-cni token change NOT to trigger nodeNeedsCapacitySync")
+	}
+	if nodeMultiNetworkChangedForAllocator(base, withOtherCNIToken, true) || nodeMultiNetworkChangedForAllocator(base, withOtherCNIToken, false) {
+		t.Fatalf("expected unrelated gke-dpv2-unified-cni token change NOT to trigger allocator queue")
+	}
+
+	withMNIPv6Added := base.DeepCopy()
+	withMNIPv6Added.Labels = map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-ipv6"}
+	if !nodeNeedsCapacitySync(withOtherCNIToken, withMNIPv6Added) {
+		t.Fatalf("expected adding mn-ipv6 label token to trigger nodeNeedsCapacitySync")
+	}
+	if !nodeMultiNetworkChangedForAllocator(withOtherCNIToken, withMNIPv6Added, true) || !nodeMultiNetworkChangedForAllocator(withOtherCNIToken, withMNIPv6Added, false) {
+		t.Fatalf("expected adding mn-ipv6 label token to trigger allocator queue")
+	}
+	if !nodeNeedsCapacitySync(withMNIPv6Added, withOtherCNIToken) {
+		t.Fatalf("expected removing mn-ipv6 label token to trigger nodeNeedsCapacitySync")
+	}
+	if !nodeMultiNetworkChangedForAllocator(withMNIPv6Added, withOtherCNIToken, true) {
+		t.Fatalf("expected removing mn-ipv6 label token to trigger allocator queue")
 	}
 }
 
@@ -494,4 +602,49 @@ func TestRun_CapacityQueue_ReactivityAndZeroGCECalls(t *testing.T) {
 		t.Fatalf("Create gnp-b failed: %v", err)
 	}
 	waitForIPCap(0, 1)
+
+	// 6. Toggling the mn-ipv6 token in cloud.google.com/gke-dpv2-unified-cni
+	// reactively publishes and withdraws IPv6 network capacity without GCE calls.
+	nwV6 := makeTestNet("net-v6", "gnp-v6", networkv1.L3NetworkType, networkv1.IPv6StackType, true, false, false, false)
+	if _, err := nwClient.NetworkingV1().Networks().Create(ctx, nwV6, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create net-v6 failed: %v", err)
+	}
+	store.Update("node-0", map[string][]string{"net-v6": {"2600:1900:1::/112"}})
+	waitForV6Cap := func(wantV6 int64) {
+		t.Helper()
+		err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 2*time.Second, true, func(ctx context.Context) (bool, error) {
+			n, err := kubeClient.CoreV1().Nodes().Get(ctx, "node-0", metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			qV6 := n.Status.Capacity[ipKey("net-v6")]
+			return qV6.Value() == wantV6, nil
+		})
+		if err != nil {
+			t.Fatalf("timed out waiting for net-v6=%d: %v", wantV6, err)
+		}
+	}
+	// Verify net-v6 stays withheld while node lacks mn-ipv6.
+	waitForIPCap(0, 1)
+	if n, err := kubeClient.CoreV1().Nodes().Get(ctx, "node-0", metav1.GetOptions{}); err != nil {
+		t.Fatalf("Get node-0 failed: %v", err)
+	} else if qV6 := n.Status.Capacity[ipKey("net-v6")]; qV6.Value() != 0 {
+		t.Fatalf("expected net-v6 capacity withheld before mn-ipv6 label, got %v", qV6)
+	}
+
+	latestNode, _ = kubeClient.CoreV1().Nodes().Get(ctx, "node-0", metav1.GetOptions{})
+	labeledNode := latestNode.DeepCopy()
+	labeledNode.Labels = map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-ipv6"}
+	if _, err := kubeClient.CoreV1().Nodes().Update(ctx, labeledNode, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update node labels failed: %v", err)
+	}
+	waitForV6Cap(32768)
+
+	latestNode, _ = kubeClient.CoreV1().Nodes().Get(ctx, "node-0", metav1.GetOptions{})
+	unlabeledNode := latestNode.DeepCopy()
+	unlabeledNode.Labels = map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration"}
+	if _, err := kubeClient.CoreV1().Nodes().Update(ctx, unlabeledNode, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update node labels (remove mn-ipv6) failed: %v", err)
+	}
+	waitForV6Cap(0)
 }

@@ -787,6 +787,9 @@ func nodeMultiNetworkChangedForAllocator(oldNode, newNode *v1.Node, populateNode
 	if !reflect.DeepEqual(filterMultiNetworkAnnotations(oldNode.GetAnnotations()), filterMultiNetworkAnnotations(newNode.GetAnnotations())) {
 		return true
 	}
+	if utilnode.HasDPv2UnifiedCNIToken(oldNode, utilnode.DPv2UnifiedCNIMNIPv6Token) != utilnode.HasDPv2UnifiedCNIToken(newNode, utilnode.DPv2UnifiedCNIMNIPv6Token) {
+		return true
+	}
 	if !populateNodeNetworkConfig && !reflect.DeepEqual(filterMultiNetworkCapacity(oldNode.Status.Capacity), filterMultiNetworkCapacity(newNode.Status.Capacity)) {
 		return true
 	}
@@ -795,9 +798,13 @@ func nodeMultiNetworkChangedForAllocator(oldNode, newNode *v1.Node, populateNode
 
 // nodeNeedsCapacitySync reports whether a Node update changed inputs consumed by
 // syncNodeIPCapacity: north-interfaces membership, node Pods capacity (used for
-// External IPAM networks), or drifted *.IP capacity values.
+// External IPAM networks), the mn-ipv6 unified CNI label token, or drifted *.IP
+// capacity values.
 func nodeNeedsCapacitySync(oldNode, newNode *v1.Node) bool {
 	if oldNode.GetAnnotations()[networkv1.NorthInterfacesAnnotationKey] != newNode.GetAnnotations()[networkv1.NorthInterfacesAnnotationKey] {
+		return true
+	}
+	if utilnode.HasDPv2UnifiedCNIToken(oldNode, utilnode.DPv2UnifiedCNIMNIPv6Token) != utilnode.HasDPv2UnifiedCNIToken(newNode, utilnode.DPv2UnifiedCNIMNIPv6Token) {
 		return true
 	}
 	if !oldNode.Status.Capacity.Pods().Equal(*newNode.Status.Capacity.Pods()) {
