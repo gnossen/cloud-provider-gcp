@@ -36,6 +36,7 @@ import (
 	"k8s.io/klog/v2"
 	kcmnames "k8s.io/kubernetes/cmd/kube-controller-manager/names"
 
+	"k8s.io/cloud-provider-gcp/pkg/controller/dynamicpodip"
 	"k8s.io/cloud-provider-gcp/providers/gce"
 	_ "k8s.io/cloud-provider-gcp/providers/gce"
 )
@@ -149,7 +150,10 @@ func main() {
 	cloudProviderFS.StringVar(&dynamicPodIPBackend, "dynamic-pod-ip-backend", "", "Selects the Pod IP allocation backend for the dynamic-pod-ip-controller ('alias-ranges' or 'ane'). Defaults to 'alias-ranges'. Requires --enable-dynamic-pod-ip-controller to be true.")
 
 	// add new controllers and initializers
-	nodeIpamController := nodeIPAMController{}
+	publishedCIDRStore := dynamicpodip.NewPublishedPodCIDRStore()
+	nodeIpamController := nodeIPAMController{
+		publishedCIDRStore: publishedCIDRStore,
+	}
 	nodeIpamController.nodeIPAMControllerOptions.NodeIPAMControllerConfiguration = &nodeIpamController.nodeIPAMControllerConfiguration
 	nodeIpamController.nodeIPAMControllerOptions.AddFlags(fss.FlagSet("nodeipam controller"))
 	controllerInitializers[kcmnames.NodeIpamController] = app.ControllerInitFuncConstructor{
@@ -179,7 +183,7 @@ func main() {
 			// Flags are parsed before constructors run, so the nodeipam
 			// --enable-multi-networking option is readable here; the same
 			// pattern is used for the tenant controller manager below.
-			return startDynamicPodIPControllerWrapper(initContext, completedConfig, cloud, nodeIpamController.nodeIPAMControllerOptions.EnableMultiNetworking)
+			return startDynamicPodIPControllerWrapper(initContext, completedConfig, cloud, nodeIpamController.nodeIPAMControllerOptions.EnableMultiNetworking, publishedCIDRStore)
 		},
 	}
 
