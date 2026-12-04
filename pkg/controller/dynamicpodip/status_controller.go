@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"strings"
 
 	networkv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/network/v1"
 	nncv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/nodenetworkconfig/v1"
@@ -91,9 +90,10 @@ type NodeNetworkConfigStatusController struct {
 	// any additional Network exists.
 	nncAlwaysWanted bool
 
-	nodeSynced cache.InformerSynced
-	queue      workqueue.TypedRateLimitingInterface[string]
-	clock      clock.Clock
+	nodeSynced     cache.InformerSynced
+	queue          workqueue.TypedRateLimitingInterface[string]
+	clock          clock.Clock
+	publishedCIDRs *PublishedPodCIDRStore
 }
 
 // NewStatusController constructs a new NodeNetworkConfigStatusController.
@@ -136,17 +136,42 @@ func NewStatusController(
 		nodeSynced:      nodeInformer.Informer().HasSynced,
 		queue:           newNodeWorkqueue("nnc-status-populator"),
 		clock:           clk,
+		publishedCIDRs:  NewPublishedPodCIDRStore(),
 	}
 
 	nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    c.enqueueNode,
 		UpdateFunc: c.handleNodeUpdate,
-		// No DeleteFunc: there is no status left to publish for a node that is
-		// gone, and the NodeNetworkConfig is removed along with it through its
-		// owner reference.
+		DeleteFunc: c.handleNodeDelete,
 	})
 
 	return c
+}
+
+// PublishedCIDRs returns the in-process store of pod CIDRs published for L3
+// networks, indexed per node and per network.
+func (c *NodeNetworkConfigStatusController) PublishedCIDRs() *PublishedPodCIDRStore {
+	if c == nil {
+		return nil
+	}
+	return c.publishedCIDRs
+}
+
+// SetPublishedCIDRStore replaces the store used by c to publish resolved per-node
+// pod CIDRs. Must be called before Run.
+func (c *NodeNetworkConfigStatusController) SetPublishedCIDRStore(store *PublishedPodCIDRStore) {
+	if c != nil && store != nil {
+		c.publishedCIDRs = store
+	}
+}
+
+func (c *NodeNetworkConfigStatusController) handleNodeDelete(obj interface{}) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	if node, ok := obj.(*v1.Node); ok && node != nil && c.publishedCIDRs != nil {
+		c.publishedCIDRs.Delete(node.Name)
+	}
 }
 
 // EnqueueNode requests an asynchronous status sync for the specified node name.
@@ -225,17 +250,11 @@ func nodeNeedsStatusSync(oldNode, newNode *v1.Node) bool {
 	return multiNetworkStateChanged(oldNode, newNode)
 }
 
-// multiNetworkStateChanged reports whether the multi-network state the CCM maintains on a Node has
-// changed.
-//
-// This duplicates nodeMultiNetworkChanged in the nodeipam/ipam package rather than sharing it:
-// that package imports this one for the status trigger, so depending on it here would create an
-// import cycle. Keep the two in sync.
+// multiNetworkStateChanged reports whether the multi-network annotations on a
+// Node have changed. Network status and *.IP capacity are excluded so netd
+// handshakes and capacity controller patches do not trigger ForceGet calls.
 func multiNetworkStateChanged(oldNode, newNode *v1.Node) bool {
-	if !reflect.DeepEqual(multiNetworkAnnotations(oldNode.GetAnnotations()), multiNetworkAnnotations(newNode.GetAnnotations())) {
-		return true
-	}
-	return !reflect.DeepEqual(multiNetworkCapacity(oldNode.Status.Capacity), multiNetworkCapacity(newNode.Status.Capacity))
+	return !reflect.DeepEqual(multiNetworkAnnotations(oldNode.GetAnnotations()), multiNetworkAnnotations(newNode.GetAnnotations()))
 }
 
 func multiNetworkAnnotations(annotations map[string]string) map[string]string {
@@ -244,7 +263,6 @@ func multiNetworkAnnotations(annotations map[string]string) map[string]string {
 	}
 	filtered := map[string]string{}
 	for _, key := range []string{
-		networkv1.NodeNetworkAnnotationKey,
 		networkv1.MultiNetworkAnnotationKey,
 		networkv1.NorthInterfacesAnnotationKey,
 	} {
@@ -252,19 +270,8 @@ func multiNetworkAnnotations(annotations map[string]string) map[string]string {
 			filtered[key] = val
 		}
 	}
-	return filtered
-}
-
-func multiNetworkCapacity(capacity v1.ResourceList) v1.ResourceList {
-	if capacity == nil {
+	if len(filtered) == 0 {
 		return nil
-	}
-	filtered := v1.ResourceList{}
-	for k, v := range capacity {
-		name := k.String()
-		if strings.HasPrefix(name, networkv1.NetworkResourceKeyPrefix) && strings.HasSuffix(name, ".IP") {
-			filtered[k] = v.DeepCopy()
-		}
 	}
 	return filtered
 }
@@ -312,6 +319,7 @@ func (c *NodeNetworkConfigStatusController) syncNode(key string) error {
 	switch {
 	case nnc == nil && !wanted:
 		klog.V(4).Infof("%s: node %q wants no NodeNetworkConfig and has none, skipping sync", c.name, node.Name)
+		c.updatePublishedCIDRs(node.Name, ifaces)
 		return nil
 	case nnc == nil:
 		nnc, err = c.createNodeNetworkConfig(ctx, node)
@@ -319,10 +327,18 @@ func (c *NodeNetworkConfigStatusController) syncNode(key string) error {
 			return err
 		}
 	case !wanted && isManagedByCCM(nnc):
-		return c.deleteNodeNetworkConfig(ctx, nnc)
+		if err := c.deleteNodeNetworkConfig(ctx, nnc); err != nil {
+			return err
+		}
+		c.updatePublishedCIDRs(node.Name, ifaces)
+		return nil
 	}
 
-	return c.publishStatus(ctx, nnc, ifaces)
+	if err := c.publishStatus(ctx, nnc, ifaces); err != nil {
+		return err
+	}
+	c.updatePublishedCIDRs(node.Name, ifaces)
+	return nil
 }
 
 // nncWanted reports whether a node with the given interfaces should have a
@@ -346,7 +362,11 @@ func (c *NodeNetworkConfigStatusController) nncWanted(ifaces []*networkInterface
 		return true
 	}
 	for _, params := range c.networkResolver.ReadyAdditionalNetworks() {
-		if findMatchingInterface(params, ifaces) != nil {
+		if !params.needsNNCPublication() {
+			continue
+		}
+		iface := findMatchingInterface(params, ifaces)
+		if iface != nil && interfaceMatchesNetworkStack(params, iface) {
 			return true
 		}
 	}
@@ -432,7 +452,25 @@ func (c *NodeNetworkConfigStatusController) reconcile(ctx context.Context, nnc *
 		klog.Errorf("Failed to get GCE state for node %q: %v", nnc.Name, err)
 		return err
 	}
-	return c.publishStatus(ctx, nnc, ifaces)
+	if err := c.publishStatus(ctx, nnc, ifaces); err != nil {
+		return err
+	}
+	c.updatePublishedCIDRs(nnc.Name, ifaces)
+	return nil
+}
+
+// updatePublishedCIDRs records all publishable pod CIDRs from ifaces into
+// publishedCIDRs so downstream capacity reconciliation observes NNC updates
+// in-process without polling GCE.
+func (c *NodeNetworkConfigStatusController) updatePublishedCIDRs(nodeName string, ifaces []*networkInterface) {
+	if c.publishedCIDRs == nil {
+		return
+	}
+	byNetwork := make(map[string][]string)
+	c.forEachPublishedPodCIDR(ifaces, func(network, _, cidr string, _ nncv1.PodCIDRType) {
+		byNetwork[network] = append(byNetwork[network], cidr)
+	})
+	c.publishedCIDRs.Update(nodeName, byNetwork)
 }
 
 // publishStatus writes Status.PodCIDRs from ifaces if it differs from what is
@@ -494,11 +532,11 @@ func (c *NodeNetworkConfigStatusController) forEachPublishedPodCIDR(ifaces []*ne
 // and the CCM follows.
 func (c *NodeNetworkConfigStatusController) forEachIPv6PodRange(ifaces []*networkInterface, fn func(network, cidr string)) {
 	for _, params := range c.networkResolver.ReadyNetworks() {
-		if !stackTypeHasIPv6(params.StackType) {
+		if params.ExternalIPv6 || !stackTypeHasIPv6(params.StackType) {
 			continue
 		}
 		iface := interfaceForNetwork(params, ifaces)
-		if iface == nil {
+		if iface == nil || !interfaceMatchesNetworkStack(params, iface) {
 			continue
 		}
 		cidr, ok := ipv6PodRange(iface.IPv6Address)

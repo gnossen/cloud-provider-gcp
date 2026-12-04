@@ -80,6 +80,10 @@ type Options struct {
 	// no informers for those CRDs are created and only the default network on
 	// nic0 is managed.
 	NetworkClient networkclientset.Interface
+	// PublishedCIDRStore, when non-nil, overrides the default store created by
+	// NodeNetworkConfigStatusController so callers (such as nodeipam) can share
+	// the same in-process store via dependency injection.
+	PublishedCIDRStore *PublishedPodCIDRStore
 }
 
 // StartControllers initializes and starts the status and/or spec controllers
@@ -159,6 +163,9 @@ func StartControllers(
 			// NodeNetworkConfig on every node.
 			opts.EnableDynamicPodIPController,
 		)
+		if opts.PublishedCIDRStore != nil {
+			statusCtrl.SetPublishedCIDRStore(opts.PublishedCIDRStore)
+		}
 		statusTrigger = statusCtrl
 		SetStatusTrigger(statusTrigger)
 	}
